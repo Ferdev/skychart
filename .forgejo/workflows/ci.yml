@@ -1,0 +1,180 @@
+# Forgejo copy of .github/workflows/ci.yml.
+# Differences from the GitHub workflow:
+# - The job runs on the self-hosted Forgejo runner pool instead of ubuntu-latest.
+#   ubuntu-24 stays the last label because forgejo-runner derives ImageOS (and so
+#   the erlef/setup-beam download) from it.
+# - Host-mode runners do not start `services:`, so Postgres 16 starts with
+#   `docker run` on 127.0.0.1:5432, waits for pg_isready and is removed at the end.
+# - Ubuntu 24.04 marks the system Python as externally managed, so the Python
+#   packages install as user packages with --break-system-packages.
+# - Browser-test logs go to CI_LOG_DIR, which falls back to $HOME/tmp when the
+#   runner does not set RUNNER_TEMP.
+# - actions/upload-artifact must be mirrored on git.ferdev.com before failed runs
+#   can publish their browser-test diagnostics.
+
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - trunk
+      - production
+  push:
+    branches:
+      - trunk
+      - production
+
+permissions:
+  contents: read
+
+env:
+  MIX_ENV: test
+  PGHOST: 127.0.0.1
+  PGUSER: postgres
+  PGPASSWORD: postgres
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: [self-hosted, linux, x64, apps-shared, ubuntu-24]
+
+    env:
+      POSTGRES_CONTAINER: skychart-ci-pg-${{ github.run_id }}-test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Prepare log directory
+        run: |
+          ci_log_dir="${RUNNER_TEMP:-$HOME/tmp}/skychart-logs"
+          mkdir -p "$ci_log_dir"
+          echo "CI_LOG_DIR=$ci_log_dir" >> "$GITHUB_ENV"
+
+      - name: Start Postgres
+        run: |
+          docker run -d --name "$POSTGRES_CONTAINER" \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=postgres \
+            -p 127.0.0.1:5432:5432 \
+            postgres:16
+          for attempt in $(seq 1 30); do
+            if docker exec "$POSTGRES_CONTAINER" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then
+              echo "Postgres is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs "$POSTGRES_CONTAINER" || true
+          echo "::error::Postgres did not become ready within 60 seconds"
+          exit 1
+
+      - name: Install image processor
+        run: sudo apt-get update && sudo apt-get install -y libvips-tools python3-pip
+
+      - name: Validate Python backend and catalog scripts
+        run: |
+          python3 -m pip install --disable-pip-version-check --user --break-system-packages -r requirements-dev.txt
+          python3 -m pytest -q tests
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run validate:tours && npm run build && npm run test:unit
+
+      - name: Build frontend for Phoenix
+        run: npm run build:phoenix && npm run test:community
+
+      - name: Set up Erlang/Elixir
+        uses: erlef/setup-beam@0f75c29430f34bb5af4cce5e3b7f6a8860fca236 # v1
+        with:
+          otp-version: "27"
+          elixir-version: "1.18"
+
+      - name: Cache Mix dependencies
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            backend_phoenix/deps
+            backend_phoenix/_build
+          key: ${{ runner.os }}-mix-${{ hashFiles('backend_phoenix/mix.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-mix-
+
+      - name: Install Phoenix dependencies
+        working-directory: backend_phoenix
+        run: mix deps.get
+
+      - name: Compile Phoenix
+        working-directory: backend_phoenix
+        run: mix compile --warnings-as-errors
+
+      - name: Run Phoenix tests
+        working-directory: backend_phoenix
+        run: mix test
+
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+
+      - name: Prepare browser-test database
+        env:
+          MIX_ENV: dev
+          PGDATABASE: starsmap_api_dev
+        working-directory: backend_phoenix
+        run: mix ecto.create --quiet && mix ecto.migrate && mix starsmap.import_catalogs
+
+      - name: Start browser-test services
+        env:
+          MIX_ENV: dev
+          PGDATABASE: starsmap_api_dev
+          PORT: "4020"
+          PYTHON_BACKEND_URL: http://127.0.0.1:8765
+          RATE_LIMIT_CAPACITY_OVERRIDE: "10000"
+        run: |
+          ci_tmp="$(dirname "$CI_LOG_DIR")"
+          nohup python3 backend/server.py >"$CI_LOG_DIR/python.log" 2>&1 &
+          echo $! >"$ci_tmp/skychart-python.pid"
+          nohup sh -c 'cd backend_phoenix && exec mix phx.server' >"$CI_LOG_DIR/phoenix.log" 2>&1 &
+          echo $! >"$ci_tmp/skychart-phoenix.pid"
+
+          for attempt in $(seq 1 90); do
+            if curl --fail --silent --show-error http://127.0.0.1:8765/api/health >/dev/null \
+              && curl --fail --silent --show-error http://127.0.0.1:4020/api/health >/dev/null \
+              && curl --fail --silent --show-error --max-time 120 http://127.0.0.1:4020/api/ephemeris >/dev/null; then
+              exit 0
+            fi
+            if ! kill -0 "$(cat "$ci_tmp/skychart-python.pid")" 2>/dev/null \
+              || ! kill -0 "$(cat "$ci_tmp/skychart-phoenix.pid")" 2>/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+          tail -n 200 "$CI_LOG_DIR/python.log" || true
+          tail -n 200 "$CI_LOG_DIR/phoenix.log" || true
+          exit 1
+
+      - name: Run browser smoke, tour, guardrail, and mobile tests
+        env:
+          ATLAS_BASE_URL: http://127.0.0.1:4020
+        run: npm run test:e2e && npm run test:mobile && npx playwright test tests/community.perf.spec.ts --project=perf --workers=1
+
+      - name: Upload browser-test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: browser-test-diagnostics
+          path: |
+            ${{ env.CI_LOG_DIR }}
+            test-results
+          if-no-files-found: ignore
+
+      - name: Stop Postgres
+        if: always()
+        run: docker rm -f "$POSTGRES_CONTAINER" >/dev/null 2>&1 || true

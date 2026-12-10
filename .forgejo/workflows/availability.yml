@@ -1,0 +1,34 @@
+# Forgejo copy of .github/workflows/availability.yml.
+# Differences from the GitHub workflow:
+# - The job runs on the self-hosted Forgejo runner pool instead of ubuntu-24.04.
+#   ubuntu-24 stays the last label because forgejo-runner derives ImageOS from it.
+
+name: External availability
+
+on:
+  schedule:
+    - cron: '12,27,42,57 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  public-health:
+    runs-on: [self-hosted, linux, x64, apps-shared, ubuntu-24]
+    timeout-minutes: 3
+    steps:
+      - name: Check public API health
+        shell: bash
+        run: |
+          set -euo pipefail
+          response=$(curl --fail --silent --show-error \
+            --connect-timeout 5 --max-time 15 \
+            --retry 2 --retry-all-errors --retry-delay 5 \
+            https://skychart.org/api/health)
+          printf '%s' "$response" | python3 -c '
+          import json, sys
+          health = json.load(sys.stdin)
+          if health.get("ok") is not True or health.get("service") != "starsmap_api":
+              raise SystemExit("Public API returned an unhealthy response")
+          print("Public HTTPS API is healthy")
+          '
