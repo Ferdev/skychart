@@ -1,6 +1,9 @@
 service: skychart
 retain_containers: 2
-image: ferdev/skychart
+# The registry server, username and image come from env so the same config
+# can push to GHCR (GitHub Actions, the defaults) or to git.ferdev.com
+# (Forgejo Actions, set in .forgejo/workflows).
+image: <%= ENV.fetch("KAMAL_IMAGE", "ferdev/skychart") %>
 
 minimum_version: 2.4.0
 
@@ -33,8 +36,8 @@ ssh:
   user: <%= ENV.fetch("DEPLOY_USER") %>
 
 registry:
-  server: ghcr.io
-  username: ferdev
+  server: <%= ENV.fetch("KAMAL_REGISTRY_SERVER", "ghcr.io") %>
+  username: <%= ENV.fetch("KAMAL_REGISTRY_USERNAME", "ferdev") %>
   password:
     - KAMAL_REGISTRY_PASSWORD
 

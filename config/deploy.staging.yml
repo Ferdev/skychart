@@ -1,5 +1,5 @@
 service: skychart-staging
-image: ferdev/skychart-staging
+image: <%= ENV.fetch("KAMAL_STAGING_IMAGE", "ferdev/skychart-staging") %>
 
 env:
   clear:

@@ -1,0 +1,190 @@
+# Forgejo copy of .github/workflows/deploy.yml.
+# Differences from the GitHub workflow:
+# - The job runs on the self-hosted Forgejo runner pool instead of ubuntu-latest.
+#   ubuntu-24 stays the last label because forgejo-runner derives ImageOS from it.
+# - Images go to the Forgejo registry: Kamal pushes and pulls
+#   git.ferdev.com/fer/skychart-staging through the KAMAL_REGISTRY_SERVER,
+#   KAMAL_REGISTRY_USERNAME and KAMAL_STAGING_IMAGE env values that config/deploy*.yml read.
+#   The login uses the KAMAL_REGISTRY_USERNAME variable and the
+#   KAMAL_REGISTRY_PASSWORD secret; there is no GitHub token fallback and no
+#   `packages: write` permission.
+
+name: Deploy Staging
+
+on:
+  push:
+    branches: [trunk]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: skychart-deploy-host
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, linux, x64, apps-shared, ubuntu-24]
+    timeout-minutes: 180
+
+    env:
+      DOCKER_BUILDKIT: 1
+      KAMAL_REGISTRY_SERVER: git.ferdev.com
+      KAMAL_REGISTRY_USERNAME: ${{ vars.KAMAL_REGISTRY_USERNAME }}
+      KAMAL_REGISTRY_PASSWORD: ${{ secrets.KAMAL_REGISTRY_PASSWORD }}
+      KAMAL_STAGING_IMAGE: fer/skychart-staging
+      SECRET_KEY_BASE: ${{ secrets.SECRET_KEY_BASE }}
+      DATABASE_URL: ${{ secrets.STAGING_DATABASE_URL }}
+      SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
+      ANALYTICS_HASH_SALT: ${{ secrets.ANALYTICS_HASH_SALT }}
+      COMMUNITY_ENABLED: ${{ vars.STAGING_COMMUNITY_ENABLED || 'false' }}
+      COMMUNITY_POOL_SIZE: ${{ vars.STAGING_COMMUNITY_POOL_SIZE || '3' }}
+      COMMUNITY_DATABASE_URL: ${{ secrets.STAGING_COMMUNITY_DATABASE_URL }}
+      COMMUNITY_SECRET: ${{ secrets.STAGING_COMMUNITY_SECRET }}
+      COMMUNITY_S3_BUCKET: ${{ secrets.STAGING_COMMUNITY_S3_BUCKET }}
+      COMMUNITY_S3_ACCESS_KEY_ID: ${{ secrets.STAGING_COMMUNITY_S3_ACCESS_KEY_ID }}
+      COMMUNITY_S3_SECRET_ACCESS_KEY: ${{ secrets.STAGING_COMMUNITY_S3_SECRET_ACCESS_KEY }}
+      COMMUNITY_MAIL_TOKEN: ${{ secrets.STAGING_COMMUNITY_MAIL_TOKEN }}
+      ANSWER_FLIGHTS_API_KEY: ${{ secrets.STAGING_ANSWER_FLIGHTS_API_KEY }}
+      COMMUNITY_BACKUP_SECRET: ${{ secrets.STAGING_COMMUNITY_BACKUP_SECRET }}
+      COMMUNITY_BACKUP_ACCESS_KEY_ID: ${{ secrets.STAGING_COMMUNITY_BACKUP_ACCESS_KEY_ID }}
+      COMMUNITY_BACKUP_SECRET_ACCESS_KEY: ${{ secrets.STAGING_COMMUNITY_BACKUP_SECRET_ACCESS_KEY }}
+      COMMUNITY_ADMIN_EMAILS: ${{ secrets.STAGING_COMMUNITY_ADMIN_EMAILS }}
+      COMMUNITY_ORIGIN: ${{ vars.STAGING_COMMUNITY_ORIGIN }}
+      COMMUNITY_MEDIA_URL: ${{ vars.STAGING_COMMUNITY_MEDIA_URL }}
+      COMMUNITY_S3_ENDPOINT: ${{ vars.STAGING_COMMUNITY_S3_ENDPOINT }}
+      COMMUNITY_S3_REGION: ${{ vars.STAGING_COMMUNITY_S3_REGION }}
+      COMMUNITY_MAIL_URL: ${{ vars.STAGING_COMMUNITY_MAIL_URL }}
+      COMMUNITY_MAIL_FROM: ${{ vars.STAGING_COMMUNITY_MAIL_FROM }}
+      ANSWER_FLIGHTS_MODEL: ${{ vars.STAGING_ANSWER_FLIGHTS_MODEL || 'claude-opus-5-5' }}
+      ANSWER_FLIGHTS_DAILY_USD: ${{ vars.STAGING_ANSWER_FLIGHTS_DAILY_USD || '5' }}
+      COMMUNITY_BACKUP_URI: ${{ vars.STAGING_COMMUNITY_BACKUP_URI }}
+      COMMUNITY_BACKUP_ENDPOINT: ${{ vars.STAGING_COMMUNITY_BACKUP_ENDPOINT }}
+      CATALOG_TILE_MANIFEST_URL: ${{ vars.STAGING_CATALOG_TILE_MANIFEST_URL }}
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+      SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+      MINIMUM_DEPLOY_FREE_GIB: "6"
+
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@6e5d382445ae5590b7449d8b3bc8cb1c2c27f617 # v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: false
+
+      - name: Install Kamal
+        run: gem install kamal -v "2.10.1"
+
+      - name: Configure SSH
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/deploy_key ~/.ssh/known_hosts
+          {
+            printf 'Host %s\n' "$DEPLOY_HOST"
+            printf '  User %s\n' "$DEPLOY_USER"
+            printf '  IdentityFile ~/.ssh/deploy_key\n'
+            printf '  IdentitiesOnly yes\n'
+            printf '  StrictHostKeyChecking yes\n'
+            printf '  UserKnownHostsFile ~/.ssh/known_hosts\n'
+            printf '  LogLevel ERROR\n'
+          } > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
+
+      - name: Log in to the Forgejo registry
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4
+        with:
+          registry: git.ferdev.com
+          username: ${{ vars.KAMAL_REGISTRY_USERNAME }}
+          password: ${{ secrets.KAMAL_REGISTRY_PASSWORD }}
+
+      - name: Verify required secrets
+        shell: bash
+        run: |
+          missing=()
+          for v in KAMAL_REGISTRY_USERNAME KAMAL_REGISTRY_PASSWORD SECRET_KEY_BASE DATABASE_URL SENTRY_DSN ANALYTICS_HASH_SALT DEPLOY_HOST DEPLOY_USER SSH_PRIVATE_KEY SSH_KNOWN_HOSTS; do
+            if [ -z "${!v}" ]; then missing+=("$v"); fi
+          done
+          if [ ${#missing[@]} -ne 0 ]; then
+            echo "::error::Missing or empty secrets: ${missing[*]}"
+            exit 1
+          fi
+          if [ "$COMMUNITY_ENABLED" = "true" ]; then
+            community_missing=()
+            for v in COMMUNITY_DATABASE_URL COMMUNITY_SECRET COMMUNITY_S3_BUCKET COMMUNITY_S3_ACCESS_KEY_ID COMMUNITY_S3_SECRET_ACCESS_KEY COMMUNITY_S3_ENDPOINT COMMUNITY_S3_REGION COMMUNITY_ORIGIN COMMUNITY_MEDIA_URL COMMUNITY_MAIL_URL COMMUNITY_MAIL_TOKEN COMMUNITY_MAIL_FROM; do
+              if [ -z "${!v}" ]; then community_missing+=("$v"); fi
+            done
+            if [ -n "$COMMUNITY_BACKUP_URI" ]; then
+              for v in COMMUNITY_BACKUP_SECRET COMMUNITY_BACKUP_ACCESS_KEY_ID COMMUNITY_BACKUP_SECRET_ACCESS_KEY; do
+                if [ -z "${!v}" ]; then community_missing+=("$v"); fi
+              done
+            fi
+            if [ ${#community_missing[@]} -ne 0 ]; then
+              echo "::error::COMMUNITY_ENABLED is true but these community settings are missing or empty: ${community_missing[*]}"
+              exit 1
+            fi
+          fi
+
+      - name: Write Kamal secrets
+        shell: bash
+        run: |
+          mkdir -p .kamal
+          umask 077
+          cat > .kamal/secrets.staging <<'SECRETS_EOF'
+          KAMAL_REGISTRY_PASSWORD=$KAMAL_REGISTRY_PASSWORD
+          SECRET_KEY_BASE=$SECRET_KEY_BASE
+          DATABASE_URL=$DATABASE_URL
+          SENTRY_DSN=$SENTRY_DSN
+          ANALYTICS_HASH_SALT=$ANALYTICS_HASH_SALT
+          COMMUNITY_DATABASE_URL=$COMMUNITY_DATABASE_URL
+          COMMUNITY_SECRET=$COMMUNITY_SECRET
+          COMMUNITY_S3_BUCKET=$COMMUNITY_S3_BUCKET
+          COMMUNITY_S3_ACCESS_KEY_ID=$COMMUNITY_S3_ACCESS_KEY_ID
+          COMMUNITY_S3_SECRET_ACCESS_KEY=$COMMUNITY_S3_SECRET_ACCESS_KEY
+          COMMUNITY_MAIL_TOKEN=$COMMUNITY_MAIL_TOKEN
+          ANSWER_FLIGHTS_API_KEY=$ANSWER_FLIGHTS_API_KEY
+          COMMUNITY_BACKUP_SECRET=$COMMUNITY_BACKUP_SECRET
+          COMMUNITY_BACKUP_ACCESS_KEY_ID=$COMMUNITY_BACKUP_ACCESS_KEY_ID
+          COMMUNITY_BACKUP_SECRET_ACCESS_KEY=$COMMUNITY_BACKUP_SECRET_ACCESS_KEY
+          COMMUNITY_ADMIN_EMAILS=$COMMUNITY_ADMIN_EMAILS
+          SECRETS_EOF
+          sed -i 's/^[[:space:]]*//' .kamal/secrets.staging
+          cp .kamal/secrets.staging .kamal/secrets-common
+
+      - name: Release stale deploy lock
+        run: kamal lock release -d staging || true
+
+      # `kamal redeploy` intentionally omits pruning. Enforce the shared
+      # retain_containers policy before pulling another image and after the
+      # replacement is proven healthy.
+      - name: Prune superseded staging artifacts
+        run: kamal prune all -d staging
+
+      - name: Verify staging host storage headroom
+        run: bash scripts/verify_deploy_storage.sh
+
+      - name: Ensure Kamal proxy
+        run: kamal proxy boot -d staging || true
+
+      # `kamal redeploy` pushes the image, then runs `docker login` for
+      # KAMAL_REGISTRY_SERVER on the staging host before it pulls there.
+      - name: Deploy to staging
+        run: kamal redeploy -d staging
+
+      - name: Smoke test staging
+        run: curl -fsS https://staging.skychart.org/api/health
+
+      - name: Enforce staging artifact retention
+        run: kamal prune all -d staging
