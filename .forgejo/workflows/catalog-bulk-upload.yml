@@ -5,8 +5,9 @@
 # - Ubuntu 24.04 has no `python` command and marks the system Python as
 #   externally managed, so the steps call `python3` and install boto3 as a user
 #   package with --break-system-packages (the GitHub image allows a plain install).
-# - actions/upload-artifact must be mirrored on git.ferdev.com before the
-#   prepare phase can publish its plan.
+# - The plan is uploaded with forgejo/upload-artifact, because
+#   actions/upload-artifact v4 and later stop on a server that is not GitHub.
+#   docs/forgejo-actions.md names the mirror that git.ferdev.com needs.
 # - The complete phase validates the manifest before the first S3 write. The
 #   GitHub workflow publishes the manifest first and validates it afterwards.
 # - The phase input reaches Bash as an env value, never as script text.
@@ -150,7 +151,7 @@ jobs:
 
       - name: Publish multipart plan
         if: inputs.phase == 'prepare'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
         with:
           name: catalog-multipart-${{ inputs.catalog_version }}
           path: catalog-multipart-plan.json

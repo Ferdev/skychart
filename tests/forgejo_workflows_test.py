@@ -38,8 +38,10 @@ MIRRORED_ACTIONS = {
     "ruby/setup-ruby",
     "webfactory/ssh-agent",
 }
-# Actions that the pull request asks to mirror before the switch.
-ACTIONS_TO_MIRROR = {"actions/upload-artifact"}
+# The action that docs/forgejo-actions.md asks to mirror before the switch.
+# actions/upload-artifact v4 and later stop on a server that is not GitHub.
+UPLOAD_ARTIFACT_COMMIT = "cb8afe72b42edc798abfb8fcb556cf660d894245"
+ACTIONS_TO_MIRROR = {"forgejo/upload-artifact"}
 
 # Steps renamed on purpose in the Forgejo copies.
 RENAMED_STEPS = {"Log in to GHCR": "Log in to the Forgejo registry"}
@@ -117,6 +119,32 @@ def test_forgejo_copy_keeps_every_github_step(name):
     # The GitHub order stays the same.
     positions = [forgejo_steps.index(step) for step in github_steps]
     assert positions == sorted(positions)
+
+
+@pytest.mark.parametrize("name", workflow_names())
+def test_setup_guide_lists_every_secret_and_variable(name):
+    body = "\n".join(line for line in forgejo_source(name).splitlines() if not line.lstrip().startswith("#"))
+    read = {
+        (setting, {"secrets": "secret", "vars": "variable"}[kind])
+        for expression in re.findall(r"\$\{\{.*?\}\}", body)
+        for kind, setting in re.findall(r"\b(secrets|vars)\.(\w+)", expression)
+    }
+    guide = (ROOT / "docs" / "forgejo-actions.md").read_text(encoding="utf-8")
+    section = guide.split(f"### `{name}`\n", 1)[1].split("\n### ", 1)[0]
+
+    assert set(re.findall(r"^\| `(\w+)` \| (secret|variable) \| \S", section, flags=re.MULTILINE)) == read
+
+
+@pytest.mark.parametrize("name", ["ci.yml", "catalog-bulk-upload.yml"])
+def test_artifact_uploads_use_the_mirror_that_the_setup_guide_names(name):
+    guide = (ROOT / "docs" / "forgejo-actions.md").read_text(encoding="utf-8")
+
+    assert re.findall(r"uses:\s*(\S*upload-artifact\S*)", forgejo_source(name)) == [
+        f"forgejo/upload-artifact@{UPLOAD_ARTIFACT_COMMIT}"
+    ]
+    assert "`https://code.forgejo.org/forgejo/upload-artifact`" in guide
+    assert "`https://git.ferdev.com/forgejo/upload-artifact`" in guide
+    assert f"`{UPLOAD_ARTIFACT_COMMIT}`" in guide
 
 
 def test_forgejo_host_writers_share_one_concurrency_group():

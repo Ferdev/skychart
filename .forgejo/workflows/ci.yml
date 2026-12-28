@@ -9,8 +9,9 @@
 #   packages install as user packages with --break-system-packages.
 # - Browser-test logs go to CI_LOG_DIR, which falls back to $HOME/tmp when the
 #   runner does not set RUNNER_TEMP.
-# - actions/upload-artifact must be mirrored on git.ferdev.com before failed runs
-#   can publish their browser-test diagnostics.
+# - Browser-test diagnostics are uploaded with forgejo/upload-artifact, because
+#   actions/upload-artifact v4 and later stop on a server that is not GitHub.
+#   docs/forgejo-actions.md names the mirror that git.ferdev.com needs.
 
 name: CI
 
@@ -167,7 +168,7 @@ jobs:
 
       - name: Upload browser-test diagnostics
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: forgejo/upload-artifact@cb8afe72b42edc798abfb8fcb556cf660d894245 # v5
         with:
           name: browser-test-diagnostics
           path: |

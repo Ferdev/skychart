@@ -178,6 +178,8 @@ jobs:
       - name: Ensure Kamal proxy
         run: kamal proxy boot -d staging || true
 
+      # `kamal redeploy` pushes the image, then runs `docker login` for
+      # KAMAL_REGISTRY_SERVER on the staging host before it pulls there.
       - name: Deploy to staging
         run: kamal redeploy -d staging
 
