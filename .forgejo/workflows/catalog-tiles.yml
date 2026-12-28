@@ -8,6 +8,8 @@
 #   git.ferdev.com (fer/skychart and fer/skychart-staging) through the
 #   KAMAL_REGISTRY_SERVER, KAMAL_REGISTRY_USERNAME, KAMAL_IMAGE and
 #   KAMAL_STAGING_IMAGE env values that config/deploy*.yml read.
+# - The dispatch inputs reach Bash as env values, never as script text, and a
+#   line break in one is rejected before it can add a line to GITHUB_ENV.
 
 name: Build Catalog Tiles
 
@@ -84,9 +86,20 @@ jobs:
 
       - name: Configure tile target
         shell: bash
+        env:
+          REQUESTED_ENVIRONMENT: ${{ inputs.target_environment || 'production' }}
+          REQUESTED_PUBLIC_BASE_URL: ${{ inputs.public_base_url }}
+          REQUESTED_S3_PREFIX: ${{ inputs.s3_prefix }}
         run: |
           set -euo pipefail
-          TARGET_ENVIRONMENT="${{ inputs.target_environment || 'production' }}"
+          for v in REQUESTED_ENVIRONMENT CATALOG_TILE_VERSION REQUESTED_PUBLIC_BASE_URL REQUESTED_S3_PREFIX; do
+            if [[ "${!v}" == *[$'\r\n']* ]]; then
+              echo "::error::$v must be a single line"
+              exit 1
+            fi
+          done
+
+          TARGET_ENVIRONMENT="$REQUESTED_ENVIRONMENT"
           CATALOG_TILE_VERSION="${CATALOG_TILE_VERSION#/}"
           CATALOG_TILE_VERSION="${CATALOG_TILE_VERSION%/}"
           if [ -z "$CATALOG_TILE_VERSION" ]; then
@@ -107,7 +120,7 @@ jobs:
               ;;
           esac
 
-          public_base_url="${{ inputs.public_base_url }}"
+          public_base_url="$REQUESTED_PUBLIC_BASE_URL"
           if [ -z "$public_base_url" ]; then
             default_base="${DEFAULT_CATALOG_TILE_PUBLIC_BASE_URL%/}"
             if [ -z "$default_base" ]; then
@@ -119,7 +132,7 @@ jobs:
           fi
           public_base_url="${public_base_url%/}"
 
-          s3_prefix="${{ inputs.s3_prefix }}"
+          s3_prefix="$REQUESTED_S3_PREFIX"
           if [ -z "$s3_prefix" ]; then
             s3_prefix="catalog-tiles/$CATALOG_TILE_VERSION"
           fi

@@ -7,6 +7,9 @@
 #   package with --break-system-packages (the GitHub image allows a plain install).
 # - actions/upload-artifact must be mirrored on git.ferdev.com before the
 #   prepare phase can publish its plan.
+# - The complete phase validates the manifest before the first S3 write. The
+#   GitHub workflow publishes the manifest first and validates it afterwards.
+# - The phase input reaches Bash as an env value, never as script text.
 
 name: Upload Bulk Catalog Artifact
 
@@ -64,6 +67,7 @@ jobs:
       CATALOG_TILE_S3_BUCKET: ${{ vars.CATALOG_TILE_S3_BUCKET }}
       CATALOG_TILE_S3_ENDPOINT_URL: ${{ vars.CATALOG_TILE_S3_ENDPOINT_URL }}
       CATALOG_TILE_S3_ACL: ${{ vars.CATALOG_TILE_S3_ACL }}
+      UPLOAD_PHASE: ${{ inputs.phase }}
       CATALOG_VERSION: ${{ inputs.catalog_version }}
       OBJECT_SIZE: ${{ inputs.object_size }}
       OBJECT_NAME: ${{ inputs.object_name }}
@@ -82,7 +86,7 @@ jobs:
           test -n "$AWS_SECRET_ACCESS_KEY"
           test -n "$CATALOG_TILE_S3_BUCKET"
           test -n "$CATALOG_TILE_S3_ENDPOINT_URL"
-          if [ "${{ inputs.phase }}" = complete ]; then
+          if [ "$UPLOAD_PHASE" = complete ]; then
             test -n "$UPLOAD_ID"
             test -n "$PARTS_BASE64"
             test -n "$MANIFEST_GZIP_BASE64"
@@ -160,13 +164,25 @@ jobs:
           import base64, gzip, json, os
           import boto3
 
+          # Completing the upload consumes its ID, so reject a bad request before
+          # any S3 call: a corrected request can then use the same upload.
+          parts = json.loads(base64.b64decode(os.environ["PARTS_BASE64"]))
+          manifest = gzip.decompress(base64.b64decode(os.environ["MANIFEST_GZIP_BASE64"]))
+          parsed = json.loads(manifest)
+          if not isinstance(parsed, dict) or parsed.get("version") != os.environ["CATALOG_VERSION"]:
+              raise SystemExit("Manifest version does not match upload version")
+          summary = {
+              "version": parsed["version"],
+              "layers": len(parsed.get("layers", [])),
+              "gaia_sources": parsed.get("source_counts", {}).get("gaia_dr3_bulk"),
+          }
+
           key = f"catalog-tiles/{os.environ['CATALOG_VERSION']}/{os.environ['OBJECT_NAME']}"
           client = boto3.client(
               "s3",
               endpoint_url=os.environ["CATALOG_TILE_S3_ENDPOINT_URL"],
               region_name=os.environ["AWS_DEFAULT_REGION"],
           )
-          parts = json.loads(base64.b64decode(os.environ["PARTS_BASE64"]))
           client.complete_multipart_upload(
               Bucket=os.environ["CATALOG_TILE_S3_BUCKET"],
               Key=key,
@@ -176,7 +192,6 @@ jobs:
           head = client.head_object(Bucket=os.environ["CATALOG_TILE_S3_BUCKET"], Key=key)
           if int(head["ContentLength"]) != int(os.environ["OBJECT_SIZE"]):
               raise SystemExit("Uploaded catalog container size does not match")
-          manifest = gzip.decompress(base64.b64decode(os.environ["MANIFEST_GZIP_BASE64"]))
           put = {
               "Bucket": os.environ["CATALOG_TILE_S3_BUCKET"],
               "Key": f"catalog-tiles/{os.environ['CATALOG_VERSION']}/manifest.json",
@@ -187,13 +202,5 @@ jobs:
           if os.environ.get("CATALOG_TILE_S3_ACL"):
               put["ACL"] = os.environ["CATALOG_TILE_S3_ACL"]
           client.put_object(**put)
-          parsed = json.loads(manifest)
-          if parsed.get("version") != os.environ["CATALOG_VERSION"]:
-              raise SystemExit("Manifest version does not match upload version")
-          print(json.dumps({
-              "version": parsed["version"],
-              "layers": len(parsed.get("layers", [])),
-              "gaia_sources": parsed.get("source_counts", {}).get("gaia_dr3_bulk"),
-              "container_bytes": head["ContentLength"],
-          }))
+          print(json.dumps({**summary, "container_bytes": head["ContentLength"]}))
           PY
